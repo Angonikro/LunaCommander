@@ -1,5 +1,11 @@
 #!/bin/sh
 set -e
+
+# Ensure the installed command launcher is executable after every package install/upgrade.
+if [ -f /usr/bin/lunacommander ]; then
+    chmod 0755 /usr/bin/lunacommander
+fi
+
 if command -v update-desktop-database >/dev/null 2>&1; then
     update-desktop-database -q /usr/share/applications || true
 fi

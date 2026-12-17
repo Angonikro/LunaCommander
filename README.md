@@ -1,4 +1,4 @@
-# LunaCommander 0.8.1
+# LunaCommander 0.8.2
 
 LunaCommander ist ein zweispaltiger Dateimanager auf Basis von Python und Qt 6. Zielsystem ist Debian 13 (Trixie) beziehungsweise Raspberry Pi OS auf ARM64. Das Programm kann auch auf anderen Debian-basierten Linux-Systemen mit den genannten Abhängigkeiten laufen.
 
@@ -79,6 +79,17 @@ Dort speichert LunaCommander unter anderem Sprache, Farbschema, Klickverhalten, 
 
 Die integrierte Hilfe öffnest du mit **F1** oder über das Menü **Hilfe**. Sie ist in Deutsch, Englisch, Französisch, Italienisch und Niederländisch verfügbar.
 
+
+## FTP-/FTPS-Stabilität
+
+- Zugriffe auf eine gemeinsame FTP-/FTPS-Steuerverbindung werden serialisiert, damit parallele Dateiaktionen und Verzeichnisaktualisierungen keine FTP-Befehle gleichzeitig über dieselbe Verbindung ausführen.
+- Ein vollständiger Kopier- oder Verschiebeauftrag hält die beteiligte FTP-/FTPS-Verbindung exklusiv. Verzeichnisaktualisierungen und weitere Übertragungen können dadurch nicht mitten in einer laufenden Übertragung dazwischenfunken.
+- Auch das Löschen einzelner Dateien und ganzer Ordner hält die FTP-/FTPS-Verbindung während Zählung und rekursivem Löschvorgang exklusiv. So können Navigation und Aktualisierungen den Löschablauf nicht unterbrechen.
+- Die FTP-Verzeichnisauflistung verwendet `MLSD` direkt mit dem vollständigen Pfad, ohne für normale Ordnerwechsel das sitzungsweite Arbeitsverzeichnis mit `CWD` umzuschalten. Bei erkannten abgebrochenen oder abgelaufenen Steuerverbindungen wird die FTP-/FTPS-Verbindung für die nächste Verzeichnisauflistung einmal automatisch neu aufgebaut.
+- Die Verzeichnisauflistung hält den FTP-Steuerkanal während des gesamten Vorgangs exklusiv. Das reduziert Konflikte beim Navigieren und wiederholten Aktualisieren der Dateiliste.
+- Beim Fallback von `MLSD` auf `NLST` wird nach der Prüfung eines Eintrags gezielt in das angeforderte Verzeichnis zurückgekehrt, statt sich auf einen relativen Wechsel mit `..` zu verlassen.
+- Die SFTP-Verarbeitung und die übrigen Dateimanager-Funktionen bleiben davon unberührt.
+
 ## Voraussetzungen und Abhängigkeiten
 
 Für Debian 13 / Raspberry Pi OS (ARM64):
@@ -110,7 +121,7 @@ Beispiel, wenn das ZIP im Download-Ordner liegt:
 
 ```bash
 mkdir -p ~/Programme
-unzip ~/Downloads/LunaCommander_0.8.1_GITHUB.zip -d ~/Programme
+unzip ~/Downloads/LunaCommander_0.8.2_GITHUB.zip -d ~/Programme
 cd ~/Programme/lunacommander
 python3 main.py
 ```
@@ -121,7 +132,7 @@ Im Download-Ordner ausführen:
 
 ```bash
 sudo apt update
-sudo apt install ./lunacommander_0.8.1_all.deb
+sudo apt install ./lunacommander_0.8.2_all.deb
 ```
 
 Danach über das Anwendungsmenü **LunaCommander** oder im Terminal mit folgendem Befehl starten:
@@ -135,7 +146,7 @@ Das DEB installiert die Anwendung nach `/usr/share/lunacommander` und legt den P
 ## Projektinformationen
 
 - Projekt: LunaCommander
-- Version: 0.8.1
+- Version: 0.8.2
 - Maintainer: LunaProject
 - Zielplattform: Debian 13 / Raspberry Pi OS, ARM64
 - Lizenz: siehe Projekt-/Quellcodehinweise im Repository.

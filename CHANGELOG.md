@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.8.2
+
+# Stabilisierung von FTP und FTPS
+- Zugriffe auf dieselbe FTP-/FTPS-Steuerverbindung werden über eine gemeinsame, wiedereintrittsfähige Sperre serialisiert. Dadurch werden gleichzeitige FTP-Befehle aus Dateiaktionen und Hintergrundaktualisierungen voneinander getrennt.
+- Ein kompletter Kopier- oder Verschiebeauftrag sperrt die beteiligte FTP-/FTPS-Verbindung bis zum Abschluss. Verzeichnisaktualisierungen und weitere Übertragungen können keine Befehlsfolgen innerhalb eines laufenden Auftrags unterbrechen.
+- Einzel- und Mehrfachlöschungen sperren die FTP-/FTPS-Verbindung jetzt über die vollständige Zähl- und Löschsequenz. Auch rekursive Verzeichnislöschungen laufen als zusammenhängender Vorgang.
+- FTP-/FTPS-Verzeichnislisten fragen `MLSD` mit dem Zielpfad ab, ohne im Normalfall `CWD` und damit den sitzungsweiten Arbeitsordner zu verändern.
+- Bei erkannten Transportabbrüchen oder abgelaufenen FTP-Steuerverbindungen wird die Verbindung einmal automatisch neu aufgebaut und die reine Leseoperation wiederholt.
+- Die FTP-Verzeichnisauflistung schützt den vollständigen Ablauf aus `PWD`, `CWD`, `MLSD` beziehungsweise `NLST` und der Rückkehr in das vorherige Verzeichnis als zusammenhängenden Vorgang.
+- Der `NLST`-Fallback stellt nach der Prüfung eines Eintrags ausdrücklich das angeforderte Verzeichnis wieder her. Dadurch hängt die Navigation nicht mehr davon ab, dass der Server `CWD ..` wie erwartet interpretiert.
+- SFTP bleibt unverändert.
+
 ## 0.8.1 
 
 # Korrektur der Zwischenablage nach Ordnerwechsel

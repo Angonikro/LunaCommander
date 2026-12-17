@@ -44,7 +44,7 @@ APP_DIR = Path(__file__).resolve().parent
 try:
     APP_VERSION = (APP_DIR / 'VERSION').read_text(encoding='utf-8').strip()
 except OSError:
-    APP_VERSION = '0.8.1'
+    APP_VERSION = '0.8.2'
 ICON_SIZES = (24, 32, 40, 48, 64)
 
 
@@ -248,42 +248,106 @@ def folder_sort_key(row):
     if d: return (2,n.casefold())
     return (3,n.casefold())
 
+class _LockedFTPClient:
+    """Serialize commands on one FTP control connection."""
+    def __init__(self, client, lock):
+        self._client = client
+        self._lock = lock
+
+    def __getattr__(self, name):
+        value = getattr(self._client, name)
+        if not callable(value):
+            return value
+        def locked_call(*args, **kwargs):
+            with self._lock:
+                return value(*args, **kwargs)
+        return locked_call
+
+
 class Remote:
     def __init__(self, proto, host, port, user, password):
         self.proto=proto
+        self.lock = threading.RLock()
+        self._ftp_config = (host, int(port), user, password) if proto in ('FTP','FTPS') else None
         if proto in ('FTP','FTPS'):
-            cls=ftplib.FTP_TLS if proto=='FTPS' else ftplib.FTP
-            self.client=cls(); self.client.connect(host,port,timeout=20); self.client.login(user,password)
-            if proto=='FTPS': self.client.prot_p()
+            self._connect_ftp()
         else:
             import paramiko
             self.ssh=paramiko.SSHClient(); self.ssh.load_system_host_keys(); self.ssh.set_missing_host_key_policy(paramiko.AutoAddPolicy())
             self.ssh.connect(hostname=host,port=port,username=user,password=password,timeout=20); self.client=self.ssh.open_sftp()
-    def list(self,path):
+
+    def _connect_ftp(self):
+        host, port, user, password = self._ftp_config
+        cls=ftplib.FTP_TLS if self.proto=='FTPS' else ftplib.FTP
+        raw=cls()
+        raw.connect(host,port,timeout=20)
+        raw.login(user,password)
+        if self.proto=='FTPS':
+            raw.prot_p()
+        self._raw_client=raw
+        self.client=_LockedFTPClient(raw,self.lock)
+
+    def _reconnect_ftp(self):
+        """Replace a stale FTP control connection while keeping the Remote object."""
+        with self.lock:
+            old=getattr(self,'_raw_client',None)
+            if old is not None:
+                try: old.close()
+                except Exception: pass
+            self._connect_ftp()
+
+    def _ftp_list_once(self,path):
         rows=[]
-        if self.proto=='SFTP':
-            for a in self.client.listdir_attr(path): rows.append((a.filename,stat.S_ISDIR(a.st_mode),a.st_size or 0))
-        else:
-            old=self.client.pwd()
+        # Kompatible Variante: erst in das Zielverzeichnis wechseln und MLSD
+        # ohne Pfadangabe ausführen. Viele FTP-Server erwarten genau dieses
+        # Verhalten und lehnen MLSD mit absolutem Pfad ab.
+        old=self.client.pwd()
+        try:
+            self.client.cwd(path)
             try:
-                self.client.cwd(path)
-                try:
-                    for n,f in self.client.mlsd():
-                        if n not in ('.','..'): rows.append((n,f.get('type')=='dir',int(f.get('size',0))))
-                except Exception:
-                    for n in self.client.nlst():
-                        n=posixpath.basename(n.rstrip('/')) or n
-                        if n in ('.','..'): continue
-                        isdir=False; size=0
-                        try: self.client.cwd(n); self.client.cwd('..'); isdir=True
+                for name,facts in self.client.mlsd():
+                    if name not in ('.','..'):
+                        rows.append((name,facts.get('type')=='dir',int(facts.get('size',0) or 0)))
+            except Exception:
+                # Fallback für Server ohne MLSD-Unterstützung.
+                for name in self.client.nlst():
+                    name=posixpath.basename(str(name).rstrip('/')) or str(name)
+                    if name in ('.','..'):
+                        continue
+                    isdir=False
+                    size=0
+                    try:
+                        self.client.cwd(name)
+                        self.client.cwd('..')
+                        isdir=True
+                    except Exception:
+                        try:
+                            size=self.client.size(name) or 0
                         except Exception:
-                            try: size=self.client.size(n) or 0
-                            except Exception: pass
-                        rows.append((n,isdir,size))
-            finally:
-                try:self.client.cwd(old)
-                except Exception:pass
+                            pass
+                    rows.append((name,isdir,size))
+        finally:
+            try:
+                self.client.cwd(old)
+            except Exception:
+                pass
+        return rows
+
+    def list(self,path):
+        if self.proto=='SFTP':
+            rows=[]
+            for a in self.client.listdir_attr(path): rows.append((a.filename,stat.S_ISDIR(a.st_mode),a.st_size or 0))
+            return sorted(rows,key=folder_sort_key)
+        with self.lock:
+            try:
+                rows=self._ftp_list_once(path)
+            except (OSError, EOFError, TimeoutError, ConnectionError, ftplib.error_proto, ftplib.error_temp):
+                # FTP servers can expire the control channel after a period of use.
+                # Reconnect transparently for the safe, read-only listing operation.
+                self._reconnect_ftp()
+                rows=self._ftp_list_once(path)
         return sorted(rows,key=folder_sort_key)
+
     def read_file(self,path):
         if self.proto=='SFTP':
             with self.client.open(path,'rb') as stream: return stream.read()
@@ -303,6 +367,12 @@ class Remote:
         else:self.client.rmd(path)
     def count_objects(self, path, is_dir=True):
         """Count a remote entry and all descendants without following links."""
+        if self.proto in ('FTP', 'FTPS'):
+            with self.lock:
+                return self._count_objects_locked(path, is_dir)
+        return self._count_objects_locked(path, is_dir)
+
+    def _count_objects_locked(self, path, is_dir=True):
         count = 1
         if not is_dir:
             return count
@@ -314,6 +384,12 @@ class Remote:
         return count
     def delete_tree(self, path, is_dir=True):
         """Delete a remote tree bottom-up for FTP, FTPS and SFTP."""
+        if self.proto in ('FTP', 'FTPS'):
+            with self.lock:
+                return self._delete_tree_locked(path, is_dir)
+        return self._delete_tree_locked(path, is_dir)
+
+    def _delete_tree_locked(self, path, is_dir=True):
         if not is_dir:
             if self.proto == 'SFTP':
                 self.client.remove(path)
@@ -327,8 +403,15 @@ class Remote:
             self.delete_tree(child, is_child_dir)
         self.rmdir(path)
     def close(self):
-        try: self.client.close(); self.ssh.close() if self.proto=='SFTP' else self.client.quit()
-        except Exception: pass
+        if self.proto in ('FTP','FTPS'):
+            with self.lock:
+                try: self._raw_client.quit()
+                except Exception:
+                    try: self._raw_client.close()
+                    except Exception: pass
+        else:
+            try: self.client.close(); self.ssh.close()
+            except Exception: pass
 
 
 HELP_CONTENT = {'de': '<h1>LunaCommander – Hilfe</h1><p>Dieser Dateimanager zeigt zwei Verzeichnisse nebeneinander. So kannst du Dateien zwischen beiden Fenstern verwalten.</p>\n<h2>1. Die zwei Dateifenster</h2><ul><li>Links und rechts wird jeweils ein eigener Ordner angezeigt.</li><li>Klicke auf einen Ordner, um ihn zu öffnen. Mit „..“ gehst du eine Ebene zurück.</li><li>Über das Pfadfeld kannst du einen Pfad direkt eingeben. Die Schaltflächen daneben dienen zum Zurückgehen, eine Ebene nach oben und zum Home-Ordner.</li><li>Das aktive Fenster ist die Quelle für Dateiaktionen; das andere Fenster ist häufig das Ziel.</li></ul>\n<h2>2. Dateien und Ordner markieren</h2><ul><li>Einfacher Linksklick markiert einen Eintrag.</li><li><b>STRG + Linksklick</b>: einzelne Einträge zur Auswahl hinzufügen oder aus ihr entfernen.</li><li><b>SHIFT + Linksklick</b>: einen zusammenhängenden Bereich auswählen.</li><li>Mehrere markierte Einträge können gemeinsam über das Archiv-Menü gepackt werden. Beim Rechtsklick auf einen bereits markierten Eintrag bleibt die Auswahl erhalten.</li></ul>\n<h2>3. Dateien verwalten</h2><ul><li><b>Kopieren / Verschieben</b>: überträgt den ausgewählten Eintrag in das jeweils andere Dateifenster.</li><li><b>Ausschneiden, Kopieren, Einfügen</b>: verwendet die Zwischenablage innerhalb des Dateimanagers.</li><li><b>Neu</b>: erstellt eine Datei oder einen Ordner.</li><li><b>Umbenennen</b>: benennt den ausgewählten Eintrag um.</li><li><b>Löschen</b>: entfernt den ausgewählten Eintrag nach Rückfrage.</li><li><b>Eigenschaften</b>: zeigt Informationen zum ausgewählten Eintrag.</li><li><b>Suchen</b>: sucht im aktiven lokalen Ordner.</li></ul>\n<h2>4. Archive erstellen und entpacken</h2><ul><li>Über <b>Archiv → Packen</b> kannst du ZIP, RAR, 7z, TAR, TAR.GZ, TAR.XZ oder TAR.BZ2 erstellen.</li><li>Markiere vor dem Packen mehrere Dateien oder Ordner, um sie gemeinsam zu archivieren.</li><li>Zum Erstellen werden die externen Programme verwendet, deren Pfade unter <b>Einstellungen → Archivprogramme</b> hinterlegt sind.</li><li>TAR, TAR.GZ, TAR.XZ und TAR.BZ2 verwenden gemeinsam den Programmeintrag „TAR“.</li><li>Über „Hier entpacken“ oder „In Ordner entpacken“ kannst du unterstützte Archive extrahieren.</li><li>Ein unterstütztes Archiv kann durch Öffnen im Dateifenster durchsucht werden.</li></ul>\n<h2>5. FTP, FTPS und SFTP</h2><ul><li>Wähle FTP, FTPS oder SFTP in der oberen Leiste, um eine Serververbindung einzurichten.</li><li>Gib Serveradresse, Port und – falls erforderlich – Benutzername und Passwort ein.</li><li>Nach erfolgreicher Verbindung kannst du entfernte Dateien im aktiven Fenster durchsuchen und Dateien übertragen.</li><li>Mit „Trennen“ beendest du die Verbindung.</li></ul>\n<h2>6. Einstellungen</h2><ul><li><b>Sprache</b>: Deutsch, Englisch, Französisch, Italienisch oder Niederländisch.</li><li><b>Farbschema</b>: Dunkel oder Hell.</li><li><b>Öffnen</b>: Einfach- oder Doppelklick zum Öffnen von Dateien und Ordnern.</li><li><b>Schriftgröße</b>: Legt die Größe der Schrift in LunaCommander fest.</li><li><b>Datei-/Ordner-Icongröße</b>: Wähle die Größe der Icons in den beiden Dateifenstern. Die Symbolleiste oben bleibt unverändert.</li><li><b>Ordnerüberwachung</b>: Aktualisiert geöffnete Ordner automatisch, wenn Dateien oder Ordner hinzugefügt, gelöscht oder umbenannt werden.</li><li><b>Startordner</b>: Lege den Standardordner für jedes Fenster fest und stelle bei Bedarf die zuletzt verwendeten Ordner beim Start wieder her.</li><li><b>Archivprogramme</b>: Programme automatisch erkennen oder ihren Pfad auswählen. Beim Erstellen eines Archivs kannst du einen eigenen Archivnamen eingeben.</li></ul><h2>7. Funktionstasten</h2><ul><li><b>F1</b> Hilfe</li><li><b>F2</b> Menü</li><li><b>F3</b> Eigenen Textbetrachter (nur Lesen) öffnen</li><li><b>F4</b> Eigenen Texteditor öffnen</li><li><b>F5</b> In das andere Fenster kopieren</li><li><b>F6</b> In das andere Fenster verschieben</li><li><b>F7</b> Neuen Ordner erstellen</li><li><b>F8</b> Löschen</li><li><b>F9</b> Einstellungen</li><li><b>F10</b> LunaCommander beenden</li></ul>\n<p><i>Tipp:</i> Wenn eine Aktion nicht verfügbar ist, prüfe zuerst, ob im aktiven Dateifenster ein passender Eintrag ausgewählt ist.</p>', 'en': "<h1>LunaCommander – Help</h1><p>This file manager displays two folders side by side, making it easy to manage and transfer files between them.</p>\n<h2>1. The two file panes</h2><ul><li>The left and right panes each display a separate folder.</li><li>Open a folder by clicking it. Select “..” to go up one level.</li><li>Type a path directly into the path field. The nearby buttons navigate back, up one level, or to the home folder.</li><li>The active pane is the source for file operations; the other pane is commonly the destination.</li></ul>\n<h2>2. Selecting files and folders</h2><ul><li>A normal left-click selects an item.</li><li><b>CTRL + left-click</b>: add an individual item to the selection or remove it.</li><li><b>SHIFT + left-click</b>: select a continuous range.</li><li>Multiple selected items can be archived together. Right-clicking an already selected item keeps the current selection.</li></ul>\n<h2>3. Managing files</h2><ul><li><b>Copy / Move</b>: transfer the selected item to the other file pane.</li><li><b>Cut, Copy, Paste</b>: use the file manager's clipboard.</li><li><b>New</b>: create a file or folder.</li><li><b>Rename</b>: rename the selected item.</li><li><b>Delete</b>: remove the selected item after confirmation.</li><li><b>Properties</b>: display information about the selected item.</li><li><b>Search</b>: search the active local folder.</li></ul>\n<h2>4. Creating and extracting archives</h2><ul><li>Use <b>Archive → Pack</b> to create ZIP, RAR, 7z, TAR, TAR.GZ, TAR.XZ, or TAR.BZ2 archives.</li><li>Select multiple files or folders first to put them into one archive.</li><li>Archive creation uses the external programs configured under <b>Settings → Archive programs</b>.</li><li>TAR, TAR.GZ, TAR.XZ, and TAR.BZ2 share one “TAR” program entry.</li><li>Use “Extract here” or “Extract to folder” to extract supported archives.</li><li>Open a supported archive in the file pane to browse its contents.</li></ul>\n<h2>5. FTP, FTPS, and SFTP</h2><ul><li>Choose FTP, FTPS, or SFTP in the top bar to configure a server connection.</li><li>Enter the server address, port, and username and password when required.</li><li>After connecting, browse remote files in the active pane and transfer files.</li><li>Choose “Disconnect” to close the connection.</li></ul>\n<h2>6. Settings</h2><ul><li><b>Language</b>: German, English, French, Italian or Dutch.</li><li><b>Color scheme</b>: Dark or light.</li><li><b>Opening</b>: Single-click or double-click to open files and folders.</li><li><b>Font size</b>: Sets the text size used in LunaCommander.</li><li><b>File/folder icon size</b>: Choose the icon size used in the two file panes. The top toolbar is not changed.</li><li><b>Folder monitoring</b>: Automatically refreshes open folders when files or folders are added, removed or renamed.</li><li><b>Startup folders</b>: Set the default folder for each pane and optionally restore the last used folders at startup.</li><li><b>Archive programs</b>: Detect executables automatically or choose their path. When creating an archive, you can enter your own archive name.</li></ul><h2>7. Function keys</h2><ul><li><b>F1</b> Help</li><li><b>F2</b> Menu</li><li><b>F3</b> Open the built-in read-only text viewer</li><li><b>F4</b> Open the built-in text editor</li><li><b>F5</b> Copy to the other pane</li><li><b>F6</b> Move to the other pane</li><li><b>F7</b> Create a new folder</li><li><b>F8</b> Delete</li><li><b>F9</b> Settings</li><li><b>F10</b> Exit LunaCommander</li></ul>\n<p><i>Tip:</i> If an action is unavailable, first check that a suitable item is selected in the active file pane.</p>", 'fr': '<h1>LunaCommander – Aide</h1><p>Ce gestionnaire de fichiers affiche deux dossiers côte à côte pour faciliter la gestion et le transfert des fichiers.</p>\n<h2>1. Les deux panneaux</h2><ul><li>Les panneaux gauche et droit affichent chacun un dossier différent.</li><li>Cliquez sur un dossier pour l’ouvrir. Choisissez « .. » pour remonter d’un niveau.</li><li>Saisissez directement un chemin dans le champ correspondant. Les boutons voisins permettent de revenir en arrière, de monter d’un niveau ou d’ouvrir le dossier personnel.</li><li>Le panneau actif sert de source pour les opérations ; l’autre panneau sert généralement de destination.</li></ul>\n<h2>2. Sélectionner des fichiers et dossiers</h2><ul><li>Un clic gauche normal sélectionne un élément.</li><li><b>CTRL + clic gauche</b> : ajouter un élément à la sélection ou le désélectionner.</li><li><b>MAJ + clic gauche</b> : sélectionner une plage continue.</li><li>Plusieurs éléments sélectionnés peuvent être archivés ensemble. Un clic droit sur un élément déjà sélectionné conserve la sélection.</li></ul>\n<h2>3. Gérer les fichiers</h2><ul><li><b>Copier / Déplacer</b> : transférer l’élément sélectionné vers l’autre panneau.</li><li><b>Couper, Copier, Coller</b> : utiliser le presse-papiers du gestionnaire.</li><li><b>Nouveau</b> : créer un fichier ou un dossier.</li><li><b>Renommer</b> : renommer l’élément sélectionné.</li><li><b>Supprimer</b> : supprimer l’élément après confirmation.</li><li><b>Propriétés</b> : afficher les informations de l’élément sélectionné.</li><li><b>Rechercher</b> : rechercher dans le dossier local actif.</li></ul>\n<h2>4. Créer et extraire des archives</h2><ul><li>Utilisez <b>Archive → Compresser</b> pour créer des archives ZIP, RAR, 7z, TAR, TAR.GZ, TAR.XZ ou TAR.BZ2.</li><li>Sélectionnez plusieurs fichiers ou dossiers avant de les regrouper dans une archive.</li><li>La création utilise les programmes externes configurés dans <b>Paramètres → Programmes d’archivage</b>.</li><li>TAR, TAR.GZ, TAR.XZ et TAR.BZ2 partagent une seule entrée de programme « TAR ».</li><li>Utilisez « Extraire ici » ou « Extraire vers un dossier » pour extraire les archives prises en charge.</li><li>Ouvrez une archive prise en charge dans le panneau pour parcourir son contenu.</li></ul>\n<h2>5. FTP, FTPS et SFTP</h2><ul><li>Choisissez FTP, FTPS ou SFTP dans la barre supérieure pour configurer une connexion serveur.</li><li>Saisissez l’adresse du serveur, le port et, si nécessaire, le nom d’utilisateur et le mot de passe.</li><li>Après la connexion, parcourez les fichiers distants dans le panneau actif et transférez-les.</li><li>Choisissez « Déconnecter » pour fermer la connexion.</li></ul>\n<h2>6. Paramètres</h2><ul><li><b>Langue</b> : allemand, anglais, français, italien ou néerlandais.</li><li><b>Thème</b> : sombre ou clair.</li><li><b>Ouverture</b> : simple ou double clic pour ouvrir les fichiers et dossiers.</li><li><b>Taille de police</b> : définit la taille du texte dans LunaCommander.</li><li><b>Taille des icônes de fichiers/dossiers</b> : choisissez la taille des icônes dans les deux panneaux. La barre d’outils supérieure n’est pas modifiée.</li><li><b>Surveillance des dossiers</b> : actualise automatiquement les dossiers ouverts lorsque des fichiers ou dossiers sont ajoutés, supprimés ou renommés.</li><li><b>Dossiers de démarrage</b> : définir le dossier par défaut de chaque panneau et restaurer éventuellement les derniers dossiers utilisés.</li><li><b>Programmes d’archivage</b> : détecter automatiquement les exécutables ou choisir leur chemin. Lors de la création d’une archive, vous pouvez saisir votre propre nom d’archive.</li></ul><h2>7. Touches de fonction</h2><ul><li><b>F1</b> Aide</li><li><b>F2</b> Menu</li><li><b>F3</b> Ouvrir le lecteur de texte intégré (lecture seule)</li><li><b>F4</b> Ouvrir l’éditeur de texte intégré</li><li><b>F5</b> Copier vers l’autre panneau</li><li><b>F6</b> Déplacer vers l’autre panneau</li><li><b>F7</b> Créer un dossier</li><li><b>F8</b> Supprimer</li><li><b>F9</b> Paramètres</li><li><b>F10</b> Quitter LunaCommander</li></ul>\n<p><i>Conseil :</i> Si une action n’est pas disponible, vérifiez qu’un élément approprié est sélectionné dans le panneau actif.</p>', 'it': '<h1>LunaCommander – Guida</h1><p>Questo file manager mostra due cartelle affiancate e consente di gestire e trasferire facilmente i file tra i due pannelli.</p>\n<h2>1. I due pannelli</h2><ul><li>Il pannello sinistro e quello destro mostrano cartelle separate.</li><li>Fai clic su una cartella per aprirla. Seleziona « .. » per salire di un livello.</li><li>Puoi inserire direttamente un percorso nel campo del percorso. I pulsanti vicini consentono di tornare indietro, salire di un livello o aprire la cartella Home.</li><li>Il pannello attivo è la sorgente delle operazioni; l’altro pannello è normalmente la destinazione.</li></ul>\n<h2>2. Selezionare file e cartelle</h2><ul><li>Un normale clic sinistro seleziona un elemento.</li><li><b>CTRL + clic sinistro</b>: aggiunge un elemento alla selezione oppure lo deseleziona.</li><li><b>MAIUSC + clic sinistro</b>: seleziona un intervallo continuo.</li><li>Più elementi selezionati possono essere archiviati insieme. Il clic destro su un elemento già selezionato mantiene la selezione.</li></ul>\n<h2>3. Gestire i file</h2><ul><li><b>Copia / Sposta</b>: trasferisce l’elemento selezionato nell’altro pannello.</li><li><b>Taglia, Copia, Incolla</b>: usa gli appunti del file manager.</li><li><b>Nuovo</b>: crea un file o una cartella.</li><li><b>Rinomina</b>: rinomina l’elemento selezionato.</li><li><b>Elimina</b>: rimuove l’elemento dopo la conferma.</li><li><b>Proprietà</b>: mostra le informazioni sull’elemento selezionato.</li><li><b>Cerca</b>: cerca nella cartella locale attiva.</li></ul>\n<h2>4. Creare ed estrarre archivi</h2><ul><li>Usa <b>Archivio → Comprimi</b> per creare archivi ZIP, RAR, 7z, TAR, TAR.GZ, TAR.XZ o TAR.BZ2.</li><li>Seleziona prima più file o cartelle per inserirli nello stesso archivio.</li><li>La creazione usa i programmi esterni configurati in <b>Impostazioni → Programmi di archiviazione</b>.</li><li>TAR, TAR.GZ, TAR.XZ e TAR.BZ2 condividono un’unica voce di programma «TAR».</li><li>Usa «Estrai qui» o «Estrai in una cartella» per estrarre gli archivi supportati.</li><li>Apri un archivio supportato nel pannello per esplorarne il contenuto.</li></ul>\n<h2>5. FTP, FTPS e SFTP</h2><ul><li>Scegli FTP, FTPS o SFTP nella barra superiore per configurare una connessione al server.</li><li>Inserisci indirizzo del server, porta e, se richiesti, nome utente e password.</li><li>Dopo la connessione puoi esplorare i file remoti nel pannello attivo e trasferirli.</li><li>Seleziona «Disconnetti» per chiudere la connessione.</li></ul>\n<h2>6. Impostazioni</h2><ul><li><b>Lingua</b>: tedesco, inglese, francese, italiano o olandese.</li><li><b>Tema</b>: scuro o chiaro.</li><li><b>Apertura</b>: clic singolo o doppio per aprire file e cartelle.</li><li><b>Dimensione carattere</b>: imposta la dimensione del testo in LunaCommander.</li><li><b>Dimensione icone file/cartelle</b>: scegli la dimensione delle icone nei due pannelli. La barra degli strumenti superiore non viene modificata.</li><li><b>Monitoraggio cartelle</b>: aggiorna automaticamente le cartelle aperte quando file o cartelle vengono aggiunti, eliminati o rinominati.</li><li><b>Cartelle iniziali</b>: imposta la cartella predefinita per ciascun pannello e, se vuoi, ripristina all’avvio le ultime cartelle utilizzate.</li><li><b>Programmi di archiviazione</b>: rileva automaticamente gli eseguibili o seleziona manualmente il percorso. Durante la creazione di un archivio puoi inserire un nome personalizzato.</li></ul><h2>7. Tasti funzione</h2><ul><li><b>F1</b> Guida</li><li><b>F2</b> Menu</li><li><b>F3</b> Apri il visualizzatore di testo integrato (sola lettura)</li><li><b>F4</b> Apri l’editor di testo integrato</li><li><b>F5</b> Copia nell’altro pannello</li><li><b>F6</b> Sposta nell’altro pannello</li><li><b>F7</b> Crea nuova cartella</li><li><b>F8</b> Elimina</li><li><b>F9</b> Impostazioni</li><li><b>F10</b> Esci da LunaCommander</li></ul>\n<p><i>Suggerimento:</i> Se un’azione non è disponibile, verifica prima che nel pannello attivo sia selezionato un elemento adatto.</p>', 'nl': '<h1>LunaCommander – Help</h1><p>Deze bestandsbeheerder toont twee mappen naast elkaar. Zo kun je bestanden tussen beide vensters beheren en overzetten.</p>\n<h2>1. De twee bestandspanelen</h2><ul><li>Het linker- en rechterpaneel tonen elk een eigen map.</li><li>Klik op een map om deze te openen. Kies „..” om één niveau omhoog te gaan.</li><li>Je kunt een pad rechtstreeks in het padveld invoeren. De knoppen ernaast gaan terug, één niveau omhoog of naar de thuismap.</li><li>Het actieve paneel is de bron voor bestandsacties; het andere paneel is meestal de bestemming.</li></ul>\n<h2>2. Bestanden en mappen selecteren</h2><ul><li>Een gewone linkermuisklik selecteert een item.</li><li><b>CTRL + linkermuisklik</b>: voeg afzonderlijke items toe aan de selectie of verwijder ze eruit.</li><li><b>SHIFT + linkermuisklik</b>: selecteer een aaneengesloten bereik.</li><li>Meerdere geselecteerde items kunnen samen worden gearchiveerd. Rechtsklikken op een al geselecteerd item behoudt de selectie.</li></ul>\n<h2>3. Bestanden beheren</h2><ul><li><b>Kopiëren / Verplaatsen</b>: zet het geselecteerde item over naar het andere paneel.</li><li><b>Knippen, Kopiëren, Plakken</b>: gebruik het klembord van de bestandsbeheerder.</li><li><b>Nieuw</b>: maak een bestand of map.</li><li><b>Hernoemen</b>: wijzig de naam van het geselecteerde item.</li><li><b>Verwijderen</b>: verwijder het geselecteerde item na bevestiging.</li><li><b>Eigenschappen</b>: toon informatie over het geselecteerde item.</li><li><b>Zoeken</b>: zoek in de actieve lokale map.</li></ul>\n<h2>4. Archieven maken en uitpakken</h2><ul><li>Gebruik <b>Archief → Inpakken</b> om ZIP-, RAR-, 7z-, TAR-, TAR.GZ-, TAR.XZ- of TAR.BZ2-archieven te maken.</li><li>Selecteer eerst meerdere bestanden of mappen om ze samen in één archief te plaatsen.</li><li>Voor het maken worden de externe programma’s gebruikt die zijn ingesteld onder <b>Instellingen → Archiveringsprogramma’s</b>.</li><li>TAR, TAR.GZ, TAR.XZ en TAR.BZ2 delen één programma-instelling „TAR”.</li><li>Gebruik „Hier uitpakken” of „Uitpakken naar map” om ondersteunde archieven uit te pakken.</li><li>Open een ondersteund archief in het bestandspaneel om de inhoud te bekijken.</li></ul>\n<h2>5. FTP, FTPS en SFTP</h2><ul><li>Kies FTP, FTPS of SFTP in de bovenste balk om een serververbinding in te stellen.</li><li>Voer het serveradres, de poort en indien nodig de gebruikersnaam en het wachtwoord in.</li><li>Na het verbinden kun je externe bestanden in het actieve paneel bekijken en overzetten.</li><li>Kies „Verbreken” om de verbinding te sluiten.</li></ul>\n<h2>6. Instellingen</h2><ul><li><b>Taal</b>: Duits, Engels, Frans, Italiaans of Nederlands.</li><li><b>Kleurenschema</b>: donker of licht.</li><li><b>Openen</b>: enkel- of dubbelklik om bestanden en mappen te openen.</li><li><b>Lettergrootte</b>: stelt de tekstgrootte in LunaCommander in.</li><li><b>Bestands-/map-icoongrootte</b>: kies de grootte van de pictogrammen in de twee bestandspanelen. De bovenste werkbalk wordt niet gewijzigd.</li><li><b>Mapbewaking</b>: vernieuwt geopende mappen automatisch wanneer bestanden of mappen worden toegevoegd, verwijderd of hernoemd.</li><li><b>Startmappen</b>: stel de standaardmap voor elk paneel in en herstel desgewenst de laatst gebruikte mappen bij het starten.</li><li><b>Archiveringsprogramma’s</b>: laat uitvoerbare programma’s automatisch detecteren of kies handmatig een programmapad. Bij het maken van een archief kun je zelf een archiefnaam invoeren.</li></ul><h2>7. Functietoetsen</h2><ul><li><b>F1</b> Help</li><li><b>F2</b> Menu</li><li><b>F3</b> Open de ingebouwde tekstviewer (alleen-lezen)</li><li><b>F4</b> Open de ingebouwde teksteditor</li><li><b>F5</b> Kopiëren naar het andere paneel</li><li><b>F6</b> Verplaatsen naar het andere paneel</li><li><b>F7</b> Nieuwe map maken</li><li><b>F8</b> Verwijderen</li><li><b>F9</b> Instellingen</li><li><b>F10</b> LunaCommander afsluiten</li></ul>\n<p><i>Tip:</i> Als een actie niet beschikbaar is, controleer dan eerst of in het actieve bestandspaneel een geschikt item is geselecteerd.</p>'}
@@ -860,7 +943,11 @@ class Pane(QWidget):
         if modifier_click:
             return
         if self.app.click_mode=='single':
-            self.activate(it,col)
+            row=it.data(0,Qt.UserRole) if it else None
+            if self.remote and row and not row[1]:
+                self.app.show_remote_file_actions(self,it)
+            else:
+                self.activate(it,col)
     def target(self,n): return posixpath.join(self.path,n) if self.remote else str(Path(self.path)/n)
     def load_archive(self, archive, inner='', remember=True):
         self.tree.setDragEnabled(False)
@@ -930,6 +1017,8 @@ class Pane(QWidget):
             self.app.open_archive_member(self.archive_file,inner)
             return
         if d:self.load(posixpath.normpath(posixpath.join(self.path,n)) if self.remote else str(Path(self.path)/n))
+        elif self.remote:
+            self.app.show_remote_file_actions(self,it)
         elif not self.remote:
             archive_suffixes=('.zip','.tar','.tar.gz','.tgz','.tar.xz','.txz','.tar.bz2','.tbz2','.7z','.rar')
             target=Path(self.target(n))
@@ -1396,6 +1485,17 @@ class DeleteWorker(QRunnable):
     def __init__(self, pane, name, is_dir):
         super().__init__(); self.pane=pane; self.name=name; self.is_dir=is_dir; self.signals=TransferSignals()
     def run(self):
+        remote = getattr(self.pane, 'remote', None)
+        locked = remote is not None and remote.proto in ('FTP', 'FTPS')
+        if locked:
+            remote.lock.acquire()
+        try:
+            self._run_delete()
+        finally:
+            if locked:
+                remote.lock.release()
+
+    def _run_delete(self):
         try:
             p=self.pane; path=p.target(self.name)
             if p.archive_file:
@@ -1501,6 +1601,17 @@ class DeleteBatchWorker(QRunnable):
             return 0
 
     def run(self):
+        remote = getattr(self.pane, 'remote', None)
+        locked = remote is not None and remote.proto in ('FTP', 'FTPS')
+        if locked:
+            remote.lock.acquire()
+        try:
+            self._run_delete_batch()
+        finally:
+            if locked:
+                remote.lock.release()
+
+    def _run_delete_batch(self):
         errors=[]
         self.deleted_count=0
         self.deleted_files=0
@@ -1691,6 +1802,26 @@ class TransferWorker(QRunnable):
                 self.cache_removed_paths.append(str(source))
 
     def run(self):
+        # A complete FTP/FTPS transfer is one control-channel transaction.
+        # Lock every participating remote for the entire job so folder refreshes
+        # and other transfers cannot interleave between CWD/RETR/STOR/DELE calls.
+        remotes = []
+        for pane in (self.src, self.dst):
+            remote = getattr(pane, 'remote', None)
+            if remote is not None and remote.proto in ('FTP', 'FTPS') and remote not in remotes:
+                remotes.append(remote)
+        remotes.sort(key=id)
+        acquired = []
+        try:
+            for remote in remotes:
+                remote.lock.acquire()
+                acquired.append(remote.lock)
+            self._run_locked()
+        finally:
+            for lock in reversed(acquired):
+                lock.release()
+
+    def _run_locked(self):
         name=posixpath.basename(self.source_path.rstrip('/')) or Path(self.source_path).name
         source_bytes = 0
         target_was_local = not self.dst.remote and not self.dst.archive_file
@@ -4487,11 +4618,30 @@ class Main(QMainWindow):
         for label,w in [('Server',host),('Port',port),('Benutzer',user),('Passwort',pw)]:f.addRow(label,w)
         buttons=QDialogButtonBox(); connect_btn=buttons.addButton('Verbinden',QDialogButtonBox.AcceptRole); cancel_btn=buttons.addButton(self.tr('cancel'),QDialogButtonBox.RejectRole); f.addRow(buttons); connect_btn.clicked.connect(d.accept); cancel_btn.clicked.connect(d.reject)
         if d.exec()!=QDialog.Accepted:return
+        r=None
         try:
-            r=Remote(proto,host.text(),int(port.text()),user.text(),pw.text()); pane=self.active or self.left
-            if pane.remote:pane.remote.close()
-            pane.remote=r;pane.load('/');self.config['last_connection']={'host':host.text(),'port':int(port.text()),'user':user.text(),'password':pw.text(),'proto':proto};self.save_config();self.statusBar().showMessage(proto+' '+self.tr('connected'))
-        except Exception as e:QMessageBox.critical(self,self.tr('connection_error'),str(e))
+            # Login alone is not enough: verify that the server also accepts a
+            # directory listing before replacing the pane's current connection.
+            # Otherwise Pane.load() can swallow the listing error and the status
+            # bar would incorrectly report a successful connection.
+            r=Remote(proto,host.text(),int(port.text()),user.text(),pw.text())
+            r.list('/')
+            pane=self.active or self.left
+            old_remote=pane.remote
+            pane.remote=r
+            pane.load('/')
+            if pane.path != '/':
+                raise RuntimeError('Die FTP-Verbindung wurde aufgebaut, aber das Startverzeichnis konnte nicht geladen werden.')
+            if old_remote and old_remote is not r:
+                old_remote.close()
+            self.config['last_connection']={'host':host.text(),'port':int(port.text()),'user':user.text(),'password':pw.text(),'proto':proto}
+            self.save_config()
+            self.statusBar().showMessage(proto+' '+self.tr('connected'))
+        except Exception as e:
+            if r is not None:
+                try: r.close()
+                except Exception: pass
+            QMessageBox.critical(self,self.tr('connection_error'),str(e))
     def disconnect(self):
         p=self.active or self.left
         if p.remote:p.remote.close();p.remote=None;p.load(str(Path.home()))
@@ -5292,6 +5442,72 @@ class Main(QMainWindow):
                 return True
             except Exception:return False
         return Path(target).exists()
+    def show_remote_file_actions(self, pane, item):
+        """Show the compact action chooser for a remote file."""
+        if pane is None or item is None or not pane.remote:
+            return
+        row=item.data(0,Qt.UserRole)
+        if not row or row[1] or row[0] == '..':
+            return
+        pane.tree.setCurrentItem(item)
+        pane.tree.clearSelection()
+        item.setSelected(True)
+        self.active=pane
+        dialog=QDialog(self)
+        dialog.setWindowTitle(row[0])
+        layout=QVBoxLayout(dialog)
+        prompts={'de':'Was möchtest du machen?','en':'What would you like to do?','fr':'Que souhaitez-vous faire ?','it':'Che cosa vuoi fare?','nl':'Wat wil je doen?'}
+        download_labels={'de':'Herunterladen','en':'Download','fr':'Télécharger','it':'Scarica','nl':'Download'}
+        layout.addWidget(QLabel(prompts.get(self.language,prompts['en']),dialog))
+        choices={}
+        for key,label in (('open',self.tr('open')),('download',download_labels.get(self.language,download_labels['en'])),('copy',self.tr('copy')),('move',self.tr('move')),('rename',self.tr('rename')),('delete',self.tr('delete'))):
+            button=QPushButton(label,dialog)
+            button.clicked.connect(lambda checked=False,value=key: (choices.update(selected=value),dialog.accept()))
+            layout.addWidget(button)
+        cancel_button=QPushButton(self.tr('cancel'),dialog)
+        cancel_button.clicked.connect(dialog.reject)
+        layout.addWidget(cancel_button)
+        dialog.setMinimumWidth(220)
+        if dialog.exec()!=QDialog.Accepted:
+            return
+        chosen=choices.get('selected')
+        if chosen == 'open':
+            # FTP files are opened from a temporary local copy; the remote file is untouched.
+            import tempfile
+            suffix=Path(row[0]).suffix
+            cache=Path(QStandardPaths.writableLocation(QStandardPaths.CacheLocation) or (Path.home()/'.cache'))/'ftp-open'
+            cache.mkdir(parents=True,exist_ok=True)
+            target=cache/(str(int(time.time()*1000000))+'-'+Path(row[0]).name)
+            try:
+                if pane.remote.proto == 'SFTP':
+                    with pane.remote.client.open(pane.target(row[0]),'rb') as src, open(target,'wb') as dst:
+                        shutil.copyfileobj(src,dst)
+                else:
+                    with open(target,'wb') as dst:
+                        pane.remote.client.retrbinary('RETR '+pane.target(row[0]),dst.write)
+                self.open_with_external_program(target)
+            except Exception as exc:
+                try: target.unlink(missing_ok=True)
+                except OSError: pass
+                QMessageBox.warning(self,self.tr('generic_error'),str(exc))
+        elif chosen == 'download':
+            destination=QFileDialog.getExistingDirectory(self,'Herunterladen',str(Path.home()))
+            if destination:
+                target_pane=self.other(pane)
+                if target_pane.remote:
+                    messages={'de':'Zum Herunterladen muss das andere Fenster einen lokalen Ordner anzeigen.','en':'The other pane must show a local folder for downloading.','fr':'L’autre panneau doit afficher un dossier local pour le téléchargement.','it':'Per scaricare, l’altro pannello deve mostrare una cartella locale.','nl':'Het andere paneel moet voor het downloaden een lokale map tonen.'}
+                    QMessageBox.information(self,self.tr('ftp'),messages.get(self.language,messages['en']))
+                else:
+                    self.copy_transfer(False,source_pane=pane,destination_pane=target_pane,destination_path=destination)
+        elif chosen == 'copy':
+            self.copy_transfer(False,source_pane=pane,destination_pane=self.other(pane))
+        elif chosen == 'move':
+            self.copy_transfer(True,source_pane=pane,destination_pane=self.other(pane))
+        elif chosen == 'rename':
+            self.rename()
+        elif chosen == 'delete':
+            self.delete()
+
     def copy_other(self):self.copy_transfer(False)
     def move_other(self):self.copy_transfer(True)
     def ask_conflict(self,name):
