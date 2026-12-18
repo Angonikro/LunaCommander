@@ -44,7 +44,7 @@ APP_DIR = Path(__file__).resolve().parent
 try:
     APP_VERSION = (APP_DIR / 'VERSION').read_text(encoding='utf-8').strip()
 except OSError:
-    APP_VERSION = '0.8.2'
+    APP_VERSION = '0.8.3'
 ICON_SIZES = (24, 32, 40, 48, 64)
 
 
@@ -1028,8 +1028,57 @@ class Pane(QWidget):
                 return
             self.app.open_with_external_program(target)
     def import_urls(self, paths, move=False, destination_path=None):
-        """Import dropped/clipboard files into a chosen local destination."""
-        if self.remote or self.archive_file or not paths:
+        """Import external local files into the pane, including FTP/SFTP destinations."""
+        if self.archive_file or not paths:
+            return
+        if self.remote:
+            # External desktop/file-manager drops have no LunaCommander source
+            # pane. Wrap each local path in a minimal source-pane adapter so the
+            # normal TransferWorker can perform its existing local-to-remote
+            # upload path (including recursive directories and move semantics).
+            from types import SimpleNamespace
+            remote_destination = str(destination_path or self.path)
+            jobs = []
+            remembered_conflict = None
+            for raw_path in paths:
+                source = Path(raw_path).expanduser()
+                if not source.exists():
+                    continue
+                target = posixpath.join(remote_destination.rstrip('/') or '/', source.name)
+                conflict = 'merge'
+                if self.app.target_exists_for_pane(self, target):
+                    if remembered_conflict is None:
+                        conflict, remember = self.app.ask_conflict(source.name)
+                        if remember and conflict in ('merge', 'replace', 'skip'):
+                            remembered_conflict = conflict
+                    else:
+                        conflict = remembered_conflict
+                    if conflict is None:
+                        break
+                    if conflict == 'skip':
+                        continue
+                source_pane = SimpleNamespace(
+                    app=self.app, remote=None, archive_file=None, archive_inner='',
+                    path=str(source.parent), load=lambda *_args, **_kwargs: None
+                )
+                worker = TransferWorker(source_pane, self, str(source), target,
+                                        source.is_dir(), move, conflict)
+                label = QLabel(source.name)
+                progress = self.app.add_queue_label(label)
+                if progress is not None:
+                    worker.signals.progress.connect(progress.setValue)
+                worker.signals.finished.connect(
+                    lambda name, ok, error, w=worker, l=label, src=source_pane, dst=self:
+                        self.app.transfer_finished(name, ok, error, w, l, src, dst)
+                )
+                jobs.append(worker)
+            if jobs:
+                self.app.transfer_queue.extend(jobs)
+                self.app.statusBar().showMessage(
+                    f'{len(jobs)} Einträge werden übertragen.' if self.app.language == 'de'
+                    else f'{len(jobs)} items queued for transfer.'
+                )
+                self.app.start_next_transfer()
             return
         dst=Path(destination_path or self.path).expanduser().resolve()
         valid=[Path(x) for x in paths if x and Path(x).exists()]

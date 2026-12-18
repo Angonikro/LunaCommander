@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.8.3
+
+# Desktop-Dateien direkt auf FTP/SFTP übertragen
+- Korrektur für externe Dateien und Ordner, die vom Desktop in ein FTP-, FTPS- oder SFTP-Fenster gezogen werden: Nach Auswahl von „Kopieren“ oder „Verschieben“ wird der Upload jetzt über die Transferwarteschlange gestartet.
+- Datei- und Ordnerübertragungen einschließlich Unterordnern verwenden den vorhandenen lokalen-zu-entfernt-Transferpfad.
+- Verschieben entfernt die lokalen Quelldateien erst nach erfolgreichem Abschluss der Übertragung.
+- Versionsnummer in Anwendung, VERSION-Datei und Debian-Paket auf 0.8.3 angehoben.
+
 ## 0.8.2
 
 # Stabilisierung von FTP und FTPS
