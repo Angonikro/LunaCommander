@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.8.4
+
+# Sichere Archivbehandlung und Verknüpfungen
+- TAR-, TAR.GZ-, TAR.XZ- und TAR.BZ2-Archive können nun auch sichere symbolische Links und Hardlinks enthalten. Die Extraktion verwendet den Python-TAR-Datenschutzfilter: Links, deren Ziele außerhalb des gewählten Entpackverzeichnisses liegen, werden blockiert.
+- Potenziell gefährliche Archivpfade und nicht unterstützte Spezialdateien werden weiterhin abgelehnt.
+- Im Rechtsklick-Kontextmenü lokaler Dateien und Ordner steht jetzt **Verknüpfung erstellen** zur Verfügung. Die Funktion legt einen symbolischen Link im aktuellen Verzeichnis an und überschreibt keine vorhandenen Einträge.
+- Versionsnummer in Anwendung, VERSION-Datei, README und Debian-Paket auf 0.8.4 angehoben.
+# Verknüpfungen sichtbar und nachvollziehbar machen
+- Symbolische Verknüpfungen werden in der Dateiliste jetzt mit einem kleinen Pfeil-Overlay am Dateisymbol gekennzeichnet; das gilt auch für Verknüpfungen auf Ordner.
+- Der Eigenschaften-Dialog zeigt bei symbolischen Verknüpfungen ausdrücklich den gespeicherten Link-Zielpfad, bei relativen Zielen zusätzlich den aufgelösten absoluten Pfad sowie Zielstatus und Zieltyp.
+- Defekte Verknüpfungen bleiben erkennbar und zeigen weiterhin ihr gespeichertes Ziel. Für Symlinks werden keine irreführenden Berechtigungsänderungen am Ziel angeboten.
+
 ## 0.8.3
 
 # Desktop-Dateien direkt auf FTP/SFTP übertragen

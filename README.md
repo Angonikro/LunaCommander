@@ -1,4 +1,4 @@
-# LunaCommander 0.8.3
+# LunaCommander 0.8.4
 
 LunaCommander ist ein zweispaltiger Dateimanager auf Basis von Python und Qt 6. Zielsystem ist Debian 13 (Trixie) beziehungsweise Raspberry Pi OS auf ARM64. Das Programm kann auch auf anderen Debian-basierten Linux-Systemen mit den genannten Abhängigkeiten laufen.
 
@@ -19,8 +19,10 @@ LunaCommander ist ein zweispaltiger Dateimanager auf Basis von Python und Qt 6. 
 - Mehrfachauswahl mit **STRG + Linksklick** und **SHIFT + Linksklick**.
 - Markierte lokale Dateien und Ordner lassen sich per gedrückter linker Maustaste aus dem Dateifenster in den Desktop oder andere Dateimanager ziehen; mehrere ausgewählte Einträge werden gemeinsam als Datei-URLs übergeben.
 - Dateien und Ordner erstellen, kopieren, verschieben, löschen, umbenennen und deren Eigenschaften anzeigen.
+- Über das Rechtsklick-Kontextmenü symbolische Verknüpfungen zu lokalen Dateien und Ordnern erstellen; vorhandene Einträge werden nicht überschrieben.
+- Symbolische Verknüpfungen sind in der Dateiliste durch ein Pfeil-Overlay am Symbol gekennzeichnet. Ihre Eigenschaften zeigen das gespeicherte Verknüpfungsziel, bei Bedarf den aufgelösten Pfad sowie Zielstatus und Zieltyp; auch defekte Verknüpfungen bleiben nachvollziehbar.
 - FTP-, FTPS- und SFTP-Verbindungen.
-- Archive erstellen: ZIP, RAR, 7z, TAR, TAR.GZ, TAR.XZ und TAR.BZ2; unterstützte Archive lassen sich im Dateifenster durchsuchen.
+- Archive erstellen: ZIP, RAR, 7z, TAR, TAR.GZ, TAR.XZ und TAR.BZ2; unterstützte Archive lassen sich im Dateifenster durchsuchen. Beim Entpacken von TAR-Archiven werden sichere interne symbolische Links und Hardlinks unterstützt; Links nach außerhalb des Zielverzeichnisses werden blockiert.
 - Dateityp-Symbole für Audio, Video, Bilder, PDF, Dokumente, Tabellen, Präsentationen, Datenträger-Images, Quellcode, Untertitel, Pakete und Torrents.
 - Optionale Bild-Miniaturen direkt in der Dateiliste; Hintergrundverarbeitung hält die Oberfläche bedienbar.
 - Kontextmenü **Öffnen mit**: LunaCommander schlägt passende installierte Programme abhängig vom Dateityp vor (zum Beispiel VLC/MPV für Video und Audio, Bildbetrachter für Bilder, PDF-Viewer für PDF, LibreOffice für Office-Dateien und Archivmanager für Archive).
@@ -121,7 +123,7 @@ Beispiel, wenn das ZIP im Download-Ordner liegt:
 
 ```bash
 mkdir -p ~/Programme
-unzip ~/Downloads/LunaCommander_0.8.2_GITHUB.zip -d ~/Programme
+unzip ~/Downloads/LunaCommander_0.8.4_GITHUB.zip -d ~/Programme
 cd ~/Programme/lunacommander
 python3 main.py
 ```
@@ -132,7 +134,7 @@ Im Download-Ordner ausführen:
 
 ```bash
 sudo apt update
-sudo apt install ./lunacommander_0.8.3_all.deb
+sudo apt install ./lunacommander_0.8.4_all.deb
 ```
 
 Danach über das Anwendungsmenü **LunaCommander** oder im Terminal mit folgendem Befehl starten:
@@ -146,7 +148,7 @@ Das DEB installiert die Anwendung nach `/usr/share/lunacommander` und legt den P
 ## Projektinformationen
 
 - Projekt: LunaCommander
-- Version: 0.8.3
+- Version: 0.8.4
 - Maintainer: LunaProject
 - Zielplattform: Debian 13 / Raspberry Pi OS, ARM64
 - Lizenz: siehe Projekt-/Quellcodehinweise im Repository.
